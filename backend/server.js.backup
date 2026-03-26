@@ -1,0 +1,1069 @@
+const express = require('express');
+const cors = require('cors');
+const { Client } = require('pg');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const multer = require('multer');
+const XLSX = require('xlsx');
+const fs = require('fs');
+require('dotenv').config();
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+const upload = multer({ dest: 'uploads/' });
+
+const getClient = () => {
+  return new Client({
+    user: 'admin_user',
+    host: 'localhost',
+    database: 'demo_unit_db',
+    password: 'admin123',
+    port: 5432,
+  });
+};
+
+// Health check
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', message: 'Server is running' });
+});
+
+// Login endpoint
+app.post('/api/auth/login', async (req, res) => {
+  const { username, password } = req.body;
+  const client = getClient();
+  
+  try {
+    await client.connect();
+    const result = await client.query(
+      'SELECT * FROM users WHERE username = $1 AND is_active = true',
+      [username]
+    );
+    
+    const user = result.rows[0];
+    
+    if (!user) {
+      return res.status(401).json({ message: 'Invalid credentials' });
+    }
+    
+    const isValid = await bcrypt.compare(password, user.password);
+    
+    if (!isValid) {
+      return res.status(401).json({ message: 'Invalid credentials' });
+    }
+    
+    const token = jwt.sign(
+      { id: user.id, username: user.username, role: user.role },
+      'your-secret-key',
+      { expiresIn: '7d' }
+    );
+    
+    res.json({
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        role: user.role
+      }
+    });
+  } catch (error) {
+    console.error('Login error:', error);
+    res.status(500).json({ message: 'Server error' });
+  } finally {
+    await client.end();
+  }
+});
+
+// Auth middleware
+const auth = (req, res, next) => {
+  const token = req.header('x-auth-token');
+  if (!token) {
+    return res.status(401).json({ message: 'No token, authorization denied' });
+  }
+  try {
+    const decoded = jwt.verify(token, 'your-secret-key');
+    req.user = decoded;
+    next();
+  } catch (error) {
+    res.status(401).json({ message: 'Token is not valid' });
+  }
+};
+
+// Get all users
+app.get('/api/users', auth, async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Admin only' });
+  }
+  
+  const client = getClient();
+  try {
+    await client.connect();
+    const result = await client.query(
+      'SELECT id, username, email, role, created_at FROM users WHERE is_active = true ORDER BY created_at DESC'
+    );
+    res.json(result.rows);
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Create user
+app.post('/api/users', auth, async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Admin only' });
+  }
+  
+  const client = getClient();
+  const { username, email, password, role } = req.body;
+  
+  try {
+    await client.connect();
+    
+    // Check if user exists
+    const existing = await client.query(
+      'SELECT id FROM users WHERE username = $1 OR email = $2',
+      [username, email]
+    );
+    
+    if (existing.rows.length > 0) {
+      return res.status(400).json({ message: 'Username or email already exists' });
+    }
+    
+    const hashedPassword = await bcrypt.hash(password, 10);
+    
+    const result = await client.query(
+      `INSERT INTO users (username, email, password, role)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, username, email, role`,
+      [username, email, hashedPassword, role || 'user']
+    );
+    
+    // Log activity
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, details)
+       VALUES ($1, $2, $3, $4)`,
+      ['USER_CREATED', req.user.id, req.user.username, { new_user: username, role }]
+    );
+    
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Delete user
+app.delete('/api/users/:id', auth, async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Admin only' });
+  }
+  
+  const client = getClient();
+  const { id } = req.params;
+  
+  try {
+    await client.connect();
+    
+    if (parseInt(id) === req.user.id) {
+      return res.status(400).json({ message: 'Cannot delete yourself' });
+    }
+    
+    const result = await client.query(
+      'UPDATE users SET is_active = false WHERE id = $1 RETURNING username',
+      [id]
+    );
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+    
+    // Log activity
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, details)
+       VALUES ($1, $2, $3, $4)`,
+      ['USER_DELETED', req.user.id, req.user.username, { deleted_user: result.rows[0].username }]
+    );
+    
+    res.json({ message: 'User deleted successfully' });
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Get all materials
+app.get('/api/materials', auth, async (req, res) => {
+  const client = getClient();
+  const { status, search, page = 1, limit = 100 } = req.query;
+  
+  try {
+    await client.connect();
+    let query = 'SELECT * FROM materials WHERE is_deleted = false';
+    const values = [];
+    let paramCount = 1;
+    
+    if (status && status !== 'all') {
+      query += ` AND status = $${paramCount}`;
+      values.push(status);
+      paramCount++;
+    }
+    
+    if (search) {
+      query += ` AND (customer_name ILIKE $${paramCount} OR material_description ILIKE $${paramCount} OR serial_no ILIKE $${paramCount})`;
+      values.push(`%${search}%`);
+      paramCount++;
+    }
+    
+    query += ' ORDER BY created_at DESC';
+    
+    const offset = (page - 1) * limit;
+    query += ` LIMIT $${paramCount} OFFSET $${paramCount + 1}`;
+    values.push(parseInt(limit), offset);
+    
+    const result = await client.query(query, values);
+    
+    const countResult = await client.query('SELECT COUNT(*) FROM materials WHERE is_deleted = false');
+    const total = parseInt(countResult.rows[0].count);
+    
+    res.json({
+      materials: result.rows,
+      total,
+      page: parseInt(page),
+      totalPages: Math.ceil(total / limit)
+    });
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: 'Error fetching materials' });
+  } finally {
+    await client.end();
+  }
+});
+
+// Get single material
+app.get('/api/materials/:id', auth, async (req, res) => {
+  const client = getClient();
+  const { id } = req.params;
+  
+  try {
+    await client.connect();
+    const result = await client.query(
+      'SELECT * FROM materials WHERE id = $1 AND is_deleted = false',
+      [id]
+    );
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'Material not found' });
+    }
+    
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: 'Error fetching material' });
+  } finally {
+    await client.end();
+  }
+});
+
+// Create material
+app.post('/api/materials', auth, async (req, res) => {
+  const client = getClient();
+  const {
+    customer_name,
+    invoice_no,
+    material_description,
+    make,
+    part_no,
+    serial_no,
+    quantity,
+    reference,
+    assigned_engineer,
+    engineer_email,
+    expected_return_date
+  } = req.body;
+  
+  try {
+    await client.connect();
+    
+    const existing = await client.query(
+      'SELECT id FROM materials WHERE serial_no = $1',
+      [serial_no]
+    );
+    
+    if (existing.rows.length > 0) {
+      return res.status(400).json({ message: 'Serial number already exists' });
+    }
+    
+    const srResult = await client.query('SELECT COALESCE(MAX(sr_no), 0) + 1 as next_sr FROM materials');
+    const sr_no = srResult.rows[0].next_sr;
+    
+    const result = await client.query(
+      `INSERT INTO materials (
+        sr_no, customer_name, invoice_no, material_description, make, part_no,
+        serial_no, quantity, reference, assigned_engineer, engineer_email, 
+        expected_return_date
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      RETURNING *`,
+      [sr_no, customer_name, invoice_no, material_description, make, part_no,
+       serial_no, quantity || 1, reference, assigned_engineer, engineer_email, 
+       expected_return_date]
+    );
+    
+    // Log activity
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, material_id, details)
+       VALUES ($1, $2, $3, $4, $5)`,
+      ['MATERIAL_CREATED', req.user.id, req.user.username, result.rows[0].id, 
+       { material: material_description }]
+    );
+    
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(400).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Update material
+app.put('/api/materials/:id', auth, async (req, res) => {
+  const client = getClient();
+  const { id } = req.params;
+  const updates = req.body;
+  
+  try {
+    await client.connect();
+    
+    const fields = [];
+    const values = [];
+    let paramCount = 1;
+    
+    const allowedFields = ['customer_name', 'invoice_no', 'material_description', 'make', 
+                           'part_no', 'serial_no', 'quantity', 'reference', 'status', 
+                           'assigned_engineer', 'engineer_email', 'expected_return_date'];
+    
+    for (const [key, value] of Object.entries(updates)) {
+      if (allowedFields.includes(key) && value !== undefined) {
+        fields.push(`${key} = $${paramCount}`);
+        values.push(value);
+        paramCount++;
+      }
+    }
+    
+    if (fields.length === 0) {
+      return res.status(400).json({ message: 'No fields to update' });
+    }
+    
+    values.push(id);
+    const query = `
+      UPDATE materials 
+      SET ${fields.join(', ')}, updated_at = CURRENT_TIMESTAMP
+      WHERE id = $${paramCount} AND is_deleted = false
+      RETURNING *
+    `;
+    
+    const result = await client.query(query, values);
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'Material not found' });
+    }
+    
+    // Log activity
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, material_id, details)
+       VALUES ($1, $2, $3, $4, $5)`,
+      ['MATERIAL_UPDATED', req.user.id, req.user.username, id, { updates }]
+    );
+    
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(400).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Soft delete material
+app.delete('/api/materials/:id', auth, async (req, res) => {
+  const client = getClient();
+  const { id } = req.params;
+  
+  try {
+    await client.connect();
+    
+    const materialResult = await client.query(
+      'SELECT * FROM materials WHERE id = $1',
+      [id]
+    );
+    
+    if (materialResult.rows.length === 0) {
+      return res.status(404).json({ message: 'Material not found' });
+    }
+    
+    const materialData = materialResult.rows[0];
+    
+    await client.query(
+      'UPDATE materials SET is_deleted = true, deleted_at = CURRENT_TIMESTAMP, deleted_by = $2 WHERE id = $1',
+      [id, req.user.id]
+    );
+    
+    await client.query(
+      `INSERT INTO deleted_materials (original_id, material_data, deleted_by)
+       VALUES ($1, $2, $3)`,
+      [id, materialData, req.user.id]
+    );
+    
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, material_id, details)
+       VALUES ($1, $2, $3, $4, $5)`,
+      ['MATERIAL_DELETED', req.user.id, req.user.username, id, 
+       { material: materialData.material_description }]
+    );
+    
+    res.json({ message: 'Material deleted successfully' });
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Restore deleted material
+app.post('/api/materials/:id/restore', auth, async (req, res) => {
+  const client = getClient();
+  const { id } = req.params;
+  
+  try {
+    await client.connect();
+    
+    const result = await client.query(
+      'UPDATE materials SET is_deleted = false, deleted_at = NULL, deleted_by = NULL WHERE id = $1 RETURNING *',
+      [id]
+    );
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'Material not found' });
+    }
+    
+    await client.query(
+      'UPDATE deleted_materials SET restored_at = CURRENT_TIMESTAMP, restored_by = $2 WHERE original_id = $1',
+      [id, req.user.id]
+    );
+    
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, material_id, details)
+       VALUES ($1, $2, $3, $4, $5)`,
+      ['MATERIAL_RESTORED', req.user.id, req.user.username, id, 
+       { material: result.rows[0].material_description }]
+    );
+    
+    res.json({ message: 'Material restored successfully', material: result.rows[0] });
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Mark as received
+app.patch('/api/materials/:id/receive', auth, async (req, res) => {
+  const client = getClient();
+  const { id } = req.params;
+  
+  try {
+    await client.connect();
+    const result = await client.query(
+      `UPDATE materials 
+       SET status = 'received', actual_return_date = CURRENT_TIMESTAMP 
+       WHERE id = $1 AND is_deleted = false 
+       RETURNING *`,
+      [id]
+    );
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'Material not found' });
+    }
+    
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, material_id, details)
+       VALUES ($1, $2, $3, $4, $5)`,
+      ['MATERIAL_RECEIVED', req.user.id, req.user.username, id, {}]
+    );
+    
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Get dashboard stats
+app.get('/api/dashboard/stats', auth, async (req, res) => {
+  const client = getClient();
+  try {
+    await client.connect();
+    
+    const statsResult = await client.query(`
+      SELECT 
+        COUNT(*) as total,
+        COUNT(CASE WHEN status = 'pending' THEN 1 END) as pending,
+        COUNT(CASE WHEN status = 'received' THEN 1 END) as received,
+        COUNT(CASE WHEN status = 'delayed' THEN 1 END) as delayed
+      FROM materials 
+      WHERE is_deleted = false
+    `);
+    
+    const customersResult = await client.query(`
+      SELECT customer_name, COUNT(*) as count
+      FROM materials 
+      WHERE is_deleted = false
+      GROUP BY customer_name
+      ORDER BY count DESC
+      LIMIT 10
+    `);
+    
+    const activitiesResult = await client.query(`
+      SELECT * FROM activity_logs 
+      ORDER BY created_at DESC 
+      LIMIT 20
+    `);
+    
+    res.json({
+      stats: statsResult.rows[0],
+      topCustomers: customersResult.rows,
+      recentActivities: activitiesResult.rows
+    });
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: 'Error fetching stats' });
+  } finally {
+    await client.end();
+  }
+});
+
+// Get deleted materials
+app.get('/api/deleted-materials', auth, async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Admin only' });
+  }
+  
+  const client = getClient();
+  try {
+    await client.connect();
+    const result = await client.query(`
+      SELECT dm.*, u.username as deleted_by_name
+      FROM deleted_materials dm
+      LEFT JOIN users u ON dm.deleted_by = u.id
+      ORDER BY dm.deleted_at DESC
+    `);
+    res.json(result.rows);
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Get audit logs
+app.get('/api/audit-logs', auth, async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Admin only' });
+  }
+  
+  const client = getClient();
+  const { limit = 100, action } = req.query;
+  
+  try {
+    await client.connect();
+    let query = 'SELECT * FROM activity_logs';
+    const values = [];
+    
+    if (action) {
+      query += ' WHERE action = $1';
+      values.push(action);
+    }
+    
+    query += ' ORDER BY created_at DESC LIMIT $' + (values.length + 1);
+    values.push(parseInt(limit));
+    
+    const result = await client.query(query, values);
+    res.json(result.rows);
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Import Excel file
+app.post('/api/import-excel', auth, upload.single('file'), async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Admin only' });
+  }
+  
+  const client = getClient();
+  
+  try {
+    if (!req.file) {
+      return res.status(400).json({ message: 'No file uploaded' });
+    }
+    
+    const workbook = XLSX.readFile(req.file.path);
+    const sheetName = workbook.SheetNames[0];
+    const worksheet = workbook.Sheets[sheetName];
+    const data = XLSX.utils.sheet_to_json(worksheet);
+    
+    await client.connect();
+    let imported = 0;
+    let skipped = 0;
+    let errors = [];
+    
+    for (const row of data) {
+      try {
+        // Map Excel columns to database fields
+        const material = {
+          customer_name: row['Customer Name'] || row['customer_name'] || row['Customer'] || row['Customer Name '] || '',
+          invoice_no: row['Invoice no'] || row['invoice_no'] || row['Invoice No'] || row['Invoice No.'] || 'NA',
+          material_description: row['Material Description'] || row['material_description'] || row['Material'] || row['Material Description '] || '',
+          make: row['Make'] || row['make'] || '',
+          part_no: row['Part No'] || row['part_no'] || row['Part No.'] || '',
+          serial_no: row['S/N'] || row['serial_no'] || row['Serial No'] || row['S/N '] || `IMP-${Date.now()}-${imported}`,
+          quantity: parseInt(row['Qty'] || row['quantity'] || row['Qty '] || 1),
+          reference: row['Ref'] || row['reference'] || row['Remarks'] || '',
+          status: (row['Status'] || row['status'] || 'pending').toLowerCase(),
+          assigned_engineer: row['Assigned Engineer'] || row['assigned_engineer'] || row['Engineer'] || row['Assigned Engineer '] || '',
+          engineer_email: row['Engineer Email'] || row['engineer_email'] || ''
+        };
+        
+        if (!material.customer_name || !material.material_description) {
+          skipped++;
+          errors.push(`Missing required fields: ${JSON.stringify(material)}`);
+          continue;
+        }
+        
+        const existing = await client.query(
+          'SELECT id FROM materials WHERE serial_no = $1',
+          [material.serial_no]
+        );
+        
+        if (existing.rows.length > 0) {
+          skipped++;
+          errors.push(`Duplicate serial number: ${material.serial_no}`);
+          continue;
+        }
+        
+        const srResult = await client.query('SELECT COALESCE(MAX(sr_no), 0) + 1 as next_sr FROM materials');
+        const sr_no = srResult.rows[0].next_sr;
+        
+        await client.query(
+          `INSERT INTO materials (
+            sr_no, customer_name, invoice_no, material_description, make, part_no,
+            serial_no, quantity, reference, status, assigned_engineer, engineer_email
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          [sr_no, material.customer_name, material.invoice_no, material.material_description,
+           material.make, material.part_no, material.serial_no, material.quantity,
+           material.reference, material.status, material.assigned_engineer,
+           material.engineer_email]
+        );
+        
+        imported++;
+      } catch (error) {
+        skipped++;
+        errors.push(`Error importing row: ${error.message}`);
+      }
+    }
+    
+    fs.unlinkSync(req.file.path);
+    
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, details)
+       VALUES ($1, $2, $3, $4)`,
+      ['EXCEL_IMPORT', req.user.id, req.user.username, { imported, skipped, errors: errors.slice(0, 5) }]
+    );
+    
+    res.json({
+      message: 'Import completed',
+      imported,
+      skipped,
+      errors: errors.slice(0, 10)
+    });
+  } catch (error) {
+    console.error('Import error:', error);
+    if (req.file && fs.existsSync(req.file.path)) {
+      fs.unlinkSync(req.file.path);
+    }
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+const PORT = 5001;
+app.listen(PORT, () => {
+  console.log(`\n🚀 Server running on http://localhost:${PORT}`);
+  console.log(`🔑 Login: POST http://localhost:${PORT}/api/auth/login`);
+  console.log(`📊 Health: http://localhost:${PORT}/api/health`);
+  console.log(`📁 Import: POST http://localhost:${PORT}/api/import-excel\n`);
+});
+
+// ============= IN-HOUSE INVENTORY ENDPOINTS =============
+
+// Get all inventory items
+app.get('/api/inventory', auth, async (req, res) => {
+  const client = getClient();
+  const { search, page = 1, limit = 50 } = req.query;
+  
+  try {
+    await client.connect();
+    let query = 'SELECT * FROM in_house_inventory WHERE status = \'active\'';
+    const values = [];
+    let paramCount = 1;
+    
+    if (search) {
+      query += ` AND (user_name ILIKE $${paramCount} OR asset_id ILIKE $${paramCount} OR make ILIKE $${paramCount} OR model_no ILIKE $${paramCount})`;
+      values.push(`%${search}%`);
+      paramCount++;
+    }
+    
+    query += ' ORDER BY created_at DESC';
+    
+    const offset = (page - 1) * limit;
+    query += ` LIMIT $${paramCount} OFFSET $${paramCount + 1}`;
+    values.push(parseInt(limit), offset);
+    
+    const result = await client.query(query, values);
+    
+    const countResult = await client.query('SELECT COUNT(*) FROM in_house_inventory WHERE status = \'active\'');
+    const total = parseInt(countResult.rows[0].count);
+    
+    res.json({
+      items: result.rows,
+      total,
+      page: parseInt(page),
+      totalPages: Math.ceil(total / limit)
+    });
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: 'Error fetching inventory' });
+  } finally {
+    await client.end();
+  }
+});
+
+// Get inventory stats
+app.get('/api/inventory/stats', auth, async (req, res) => {
+  const client = getClient();
+  try {
+    await client.connect();
+    
+    const statsResult = await client.query(`
+      SELECT 
+        COUNT(*) as total,
+        COUNT(DISTINCT make) as unique_makes,
+        COUNT(DISTINCT user_name) as users_assigned
+      FROM in_house_inventory 
+      WHERE status = 'active'
+    `);
+    
+    const makeResult = await client.query(`
+      SELECT make, COUNT(*) as count
+      FROM in_house_inventory 
+      WHERE status = 'active' AND make IS NOT NULL
+      GROUP BY make
+      ORDER BY count DESC
+    `);
+    
+    const ramResult = await client.query(`
+      SELECT ram, COUNT(*) as count
+      FROM in_house_inventory 
+      WHERE status = 'active' AND ram IS NOT NULL
+      GROUP BY ram
+      ORDER BY count DESC
+    `);
+    
+    const recentResult = await client.query(`
+      SELECT * FROM in_house_inventory 
+      WHERE status = 'active'
+      ORDER BY created_at DESC 
+      LIMIT 10
+    `);
+    
+    res.json({
+      stats: statsResult.rows[0],
+      byMake: makeResult.rows,
+      byRam: ramResult.rows,
+      recentItems: recentResult.rows
+    });
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: 'Error fetching stats' });
+  } finally {
+    await client.end();
+  }
+});
+
+// Create inventory item
+app.post('/api/inventory', auth, async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Admin only' });
+  }
+  
+  const client = getClient();
+  const {
+    asset_id, user_name, host_name, make, model_no, laptop_serial,
+    adapter_serial, processor, ram, hdd, windows_version,
+    windows_lic_key, ms_office_version, ms_office_lic_key,
+    mouse, laptop_bag, head_phone_make, external_device, ms_office_mac_email
+  } = req.body;
+  
+  try {
+    await client.connect();
+    
+    const existing = await client.query(
+      'SELECT id FROM in_house_inventory WHERE asset_id = $1',
+      [asset_id]
+    );
+    
+    if (existing.rows.length > 0) {
+      return res.status(400).json({ message: 'Asset ID already exists' });
+    }
+    
+    const result = await client.query(
+      `INSERT INTO in_house_inventory (
+        asset_id, user_name, host_name, make, model_no, laptop_serial,
+        adapter_serial, processor, ram, hdd, windows_version,
+        windows_lic_key, ms_office_version, ms_office_lic_key,
+        mouse, laptop_bag, head_phone_make, external_device, ms_office_mac_email
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+      RETURNING *`,
+      [asset_id, user_name, host_name, make, model_no, laptop_serial,
+       adapter_serial, processor, ram, hdd, windows_version,
+       windows_lic_key, ms_office_version, ms_office_lic_key,
+       mouse, laptop_bag, head_phone_make, external_device, ms_office_mac_email]
+    );
+    
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, details)
+       VALUES ($1, $2, $3, $4)`,
+      ['INVENTORY_ADDED', req.user.id, req.user.username, { asset_id, user_name }]
+    );
+    
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(400).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Update inventory item
+app.put('/api/inventory/:id', auth, async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Admin only' });
+  }
+  
+  const client = getClient();
+  const { id } = req.params;
+  const updates = req.body;
+  
+  try {
+    await client.connect();
+    
+    const fields = [];
+    const values = [];
+    let paramCount = 1;
+    
+    const allowedFields = ['user_name', 'host_name', 'make', 'model_no', 'laptop_serial',
+                           'adapter_serial', 'processor', 'ram', 'hdd', 'windows_version',
+                           'windows_lic_key', 'ms_office_version', 'ms_office_lic_key',
+                           'mouse', 'laptop_bag', 'head_phone_make', 'external_device', 
+                           'ms_office_mac_email', 'status'];
+    
+    for (const [key, value] of Object.entries(updates)) {
+      if (allowedFields.includes(key) && value !== undefined) {
+        fields.push(`${key} = $${paramCount}`);
+        values.push(value);
+        paramCount++;
+      }
+    }
+    
+    if (fields.length === 0) {
+      return res.status(400).json({ message: 'No fields to update' });
+    }
+    
+    values.push(id);
+    const query = `
+      UPDATE in_house_inventory 
+      SET ${fields.join(', ')}, updated_at = CURRENT_TIMESTAMP
+      WHERE id = $${paramCount}
+      RETURNING *
+    `;
+    
+    const result = await client.query(query, values);
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'Item not found' });
+    }
+    
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, details)
+       VALUES ($1, $2, $3, $4)`,
+      ['INVENTORY_UPDATED', req.user.id, req.user.username, { id, updates }]
+    );
+    
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(400).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Delete inventory item
+app.delete('/api/inventory/:id', auth, async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Admin only' });
+  }
+  
+  const client = getClient();
+  const { id } = req.params;
+  
+  try {
+    await client.connect();
+    
+    const result = await client.query(
+      'UPDATE in_house_inventory SET status = $1 WHERE id = $2 RETURNING *',
+      ['inactive', id]
+    );
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'Item not found' });
+    }
+    
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, details)
+       VALUES ($1, $2, $3, $4)`,
+      ['INVENTORY_DELETED', req.user.id, req.user.username, { id }]
+    );
+    
+    res.json({ message: 'Item deleted successfully' });
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+console.log('✅ Inventory endpoints added');
+
+// Update user profile
+app.put('/api/users/profile', auth, async (req, res) => {
+  const client = getClient();
+  const { username, email } = req.body;
+  
+  try {
+    await client.connect();
+    
+    // Check if username is taken by another user
+    const existingUser = await client.query(
+      'SELECT id FROM users WHERE username = $1 AND id != $2',
+      [username, req.user.id]
+    );
+    
+    if (existingUser.rows.length > 0) {
+      return res.status(400).json({ message: 'Username already taken' });
+    }
+    
+    const result = await client.query(
+      'UPDATE users SET username = $1, email = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3 RETURNING id, username, email, role',
+      [username, email, req.user.id]
+    );
+    
+    // Log activity
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, details)
+       VALUES ($1, $2, $3, $4)`,
+      ['PROFILE_UPDATED', req.user.id, req.user.username, { username, email }]
+    );
+    
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+// Change password
+app.post('/api/users/change-password', auth, async (req, res) => {
+  const client = getClient();
+  const { currentPassword, newPassword } = req.body;
+  
+  try {
+    await client.connect();
+    
+    // Get current user with password
+    const userResult = await client.query(
+      'SELECT * FROM users WHERE id = $1',
+      [req.user.id]
+    );
+    
+    const user = userResult.rows[0];
+    
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+    
+    // Verify current password
+    const isValid = await bcrypt.compare(currentPassword, user.password);
+    if (!isValid) {
+      return res.status(400).json({ message: 'Current password is incorrect' });
+    }
+    
+    // Hash new password
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    
+    // Update password
+    await client.query(
+      'UPDATE users SET password = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+      [hashedPassword, req.user.id]
+    );
+    
+    // Log activity
+    await client.query(
+      `INSERT INTO activity_logs (action, user_id, username, details)
+       VALUES ($1, $2, $3, $4)`,
+      ['PASSWORD_CHANGED', req.user.id, req.user.username, {}]
+    );
+    
+    res.json({ message: 'Password changed successfully' });
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ message: error.message });
+  } finally {
+    await client.end();
+  }
+});
+
+console.log('✅ Profile endpoints added');
